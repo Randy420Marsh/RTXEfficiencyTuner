@@ -7,7 +7,7 @@ torchvision
 # Plotting (tune_and_graph.py)
 matplotlib
 
-# NVIDIA GPU monitoring — official NVML bindings (rtx_tuner_v3.py)
+# NVIDIA GPU monitoring — official NVML bindings (rtx_tuner_v3.py, fan count in tune_and_graph.py)
 # Replaces the deprecated third-party 'pynvml' package; same import name
 nvidia-ml-py
 

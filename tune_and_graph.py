@@ -4,6 +4,7 @@ import time
 import multiprocessing
 import sys
 import os
+import signal
 import importlib.util
 import re
 import argparse
@@ -25,30 +26,93 @@ if "DISPLAY" not in os.environ:
     os.environ["DISPLAY"] = ":0"
 
 
+def get_fan_ids(gpu_id):
+    """Return the nvidia-settings fan indices that belong to this GPU.
+
+    nvidia-settings numbers fans across all GPUs, and most cards have more than
+    one, so count the fans of the cards before this one.
+    """
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        try:
+            counts = [pynvml.nvmlDeviceGetNumFans(pynvml.nvmlDeviceGetHandleByIndex(i))
+                      for i in range(gpu_id + 1)]
+        finally:
+            pynvml.nvmlShutdown()
+        start = sum(counts[:gpu_id])
+        return list(range(start, start + counts[gpu_id]))
+    except Exception as e:
+        print(f"[Warning] Could not read the fan count ({e}). Is nvidia-ml-py installed?")
+        if gpu_id == 0:
+            return [0]
+        print("          Leaving the fans on their auto-curve.")
+        return []
+
+
 def set_fan_speed(gpu_id, speed_percent):
-    """Takes control of the fan curve and forces a static speed."""
+    """Takes control of the fan curve and forces a static speed on every fan of the GPU."""
+    fan_ids = get_fan_ids(gpu_id)
+    if not fan_ids:
+        return
     print(f"-> Overriding GPU fan curve... forcing fans to {speed_percent}%")
     subprocess.run(["sudo", "nvidia-settings", "-a", f"[gpu:{gpu_id}]/GPUFanControlState=1"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["sudo", "nvidia-settings", "-a", f"[fan:0]/GPUTargetFanSpeed={speed_percent}"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for fan_id in fan_ids:
+        subprocess.run(["sudo", "nvidia-settings", "-a", f"[fan:{fan_id}]/GPUTargetFanSpeed={speed_percent}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def reset_fan_speed(gpu_id):
-    """Returns the fans to their default hardware auto-curve."""
-    print("-> Releasing GPU fan control to default auto-curve...")
-    subprocess.run(["sudo", "nvidia-settings", "-a", f"[gpu:{gpu_id}]/GPUFanControlState=0"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def start_restore_guard(gpu_id, stock_power_limit):
+    """Start a small root process that puts the GPU back to stock when its stdin closes.
+
+    That happens in restore_stock(), and also if this script is killed or its
+    terminal is closed. It becomes root now, so it does not need sudo again later.
+    """
+    cmd = (
+        "trap '' INT HUP TERM; cat >/dev/null; "
+        'nvidia-smi -i "$1" -rgc; nvidia-smi -i "$1" -pl "$2"; '
+        'nvidia-settings -a "[gpu:$1]/GPUFanControlState=0"; exit 0'
+    )
+    return subprocess.Popen(
+        ["sudo", "sh", "-c", cmd, "sh", str(gpu_id), str(int(stock_power_limit))],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
 
 
-def gpu_stress_test(ready_event, iteration_counter):
-    """Generates continuous GPU load using PyTorch.
+def restore_stock(guard, gpu_id, stock_power_limit):
+    """Reset clocks, power limit and fan control to stock."""
+    guard.stdin.close()
+    try:
+        if guard.wait(timeout=30) == 0:
+            return
+    except subprocess.TimeoutExpired:
+        pass
+    # The guard could not do it, so do it directly.
+    g = str(gpu_id)
+    for cmd in (["nvidia-smi", "-i", g, "-rgc"],
+                ["nvidia-smi", "-i", g, "-pl", str(int(stock_power_limit))],
+                ["nvidia-settings", "-a", f"[gpu:{g}]/GPUFanControlState=0"]):
+        subprocess.run(["sudo"] + cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def gpu_stress_test(gpu_id, ready_event, iteration_counter):
+    """Generates continuous load on the selected GPU using PyTorch.
 
     Signals `ready_event` once the GPU is actually crunching, so the parent can
     confirm the load is live before it starts trusting any measurements.
     Increments `iteration_counter` after each completed kernel so the parent can
     compute throughput (ops/sec) during the measurement windows.
     """
+    # The parent turns these into a clean shutdown; the worker should just stop.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+    # Show CUDA only the selected card, numbered the way nvidia-smi numbers them.
+    # (CUDA's own default order is fastest first.) Must be set before CUDA starts.
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+
     try:
         import torch
     except ImportError:
@@ -60,7 +124,7 @@ def gpu_stress_test(ready_event, iteration_counter):
             print("[Stress] torch.cuda.is_available() is False; no CUDA device visible.", file=sys.stderr)
             return
 
-        device = torch.device("cuda:0")
+        device = torch.device("cuda:0")  # the only visible card, see above
         size = 8192
         a = torch.rand((size, size), device=device)
         b = torch.rand((size, size), device=device)
@@ -70,7 +134,8 @@ def gpu_stress_test(ready_event, iteration_counter):
         torch.cuda.synchronize()
         ready_event.set()
 
-        while True:
+        # Stop if the main script is gone, so the card is not left under load.
+        while multiprocessing.parent_process().is_alive():
             torch.matmul(a, b)
             torch.cuda.synchronize()
             with iteration_counter.get_lock():
@@ -363,7 +428,7 @@ def parse_args():
 
 
 def wait_for_cool(gpu_id, target_temp=40.0, cool_period=0,
-                  stable_window=30, poll_interval=5):
+                  stable_window=30, poll_interval=5, stall_time=120):
     """Wait cool_period s, then poll until GPU temp ≤ target_temp AND stable.
 
     Two-phase approach:
@@ -374,15 +439,28 @@ def wait_for_cool(gpu_id, target_temp=40.0, cool_period=0,
     thermal mass), but the heatsink bulk — vapor chamber, fins, heatpipes — keeps
     releasing stored heat back into the die.  A still-declining reading means the
     system hasn't equilibrated and the next step would start from a hotter baseline.
+
+    Neither phase waits forever. If the card idles warmer than target_temp, phase 1
+    ends once the temperature has not dropped by 1°C for stall_time seconds and the
+    sweep continues from there. Phase 2 gives up stall_time after its window.
     """
     if cool_period > 0:
         print(f"-> Cooling down ({cool_period}s minimum)...", flush=True)
         time.sleep(cool_period)
 
     # Phase 1: wait below threshold
+    lowest = None
+    lowest_at = time.monotonic()
     while True:
         _, temp, _ = get_gpu_stats(gpu_id)
         if temp <= target_temp:
+            break
+        if lowest is None or temp <= lowest - 1:
+            lowest, lowest_at = temp, time.monotonic()
+        elif time.monotonic() - lowest_at >= stall_time:
+            print(f"[Warning] GPU settled at {temp:.1f}°C and will not reach {target_temp:.0f}°C. "
+                  f"Continuing from here; use a higher --cool-temp to avoid this wait.", flush=True)
+            target_temp = temp + 1   # allow for sensor jitter in phase 2
             break
         print(f"   {temp:.1f}°C > {target_temp:.0f}°C — waiting {poll_interval}s...", flush=True)
         time.sleep(poll_interval)
@@ -398,8 +476,12 @@ def wait_for_cool(gpu_id, target_temp=40.0, cool_period=0,
     print(f"-> Below {target_temp:.0f}°C — checking heatsink stability "
           f"({stable_window}s window, need < 0.5°C drift)...", flush=True)
 
+    give_up_at = time.monotonic() + stable_window + stall_time
     while True:
         _, temp, _ = get_gpu_stats(gpu_id)
+        if time.monotonic() >= give_up_at:
+            print(f"[Warning] GPU temperature is still moving ({temp:.1f}°C). Continuing anyway.", flush=True)
+            return
 
         if temp > target_temp:
             history.clear()
@@ -420,14 +502,14 @@ def wait_for_cool(gpu_id, target_temp=40.0, cool_period=0,
         time.sleep(poll_interval)
 
 
-def launch_stress(iteration_counter):
+def launch_stress(gpu_id, iteration_counter):
     """Start a fresh stress worker and wait up to 30 s for the GPU load to confirm.
 
     Returns the Process on success, or None if the worker never signalled ready
     (which means the GPU stayed idle and measurements would be meaningless).
     """
     ready_event = multiprocessing.Event()
-    process = multiprocessing.Process(target=gpu_stress_test, args=(ready_event, iteration_counter))
+    process = multiprocessing.Process(target=gpu_stress_test, args=(gpu_id, ready_event, iteration_counter))
     process.start()
     if not ready_event.wait(timeout=30):
         print("[Error] GPU load never started (worker failed to signal).")
@@ -518,6 +600,13 @@ def print_recommended_commands(best_mhz_step, best_opw_step, gpu_id, default_pow
     print(sep)
 
 
+def _stop_on_signal(signum, frame):
+    if signum == signal.SIGHUP:
+        # The terminal is gone, and printing to it would break the cleanup.
+        sys.stdout = sys.stderr = open(os.devnull, "w")
+    raise KeyboardInterrupt
+
+
 def main():
     args = parse_args()
 
@@ -584,40 +673,45 @@ def main():
 
     g = str(gpu_id)
 
-    # --- Fan ramp-up ---
-    # Set fans to 100% first, then wait a full minute. Fan motors have inertia
-    # and can take 30-60 s to reach full RPM from idle — measuring before they
-    # spin up gives falsely warm temps.
-    set_fan_speed(gpu_id, 100)
-    print("\n-> Waiting 60 s for fans to reach full speed...")
-    time.sleep(60)
-
-    # Ensure the card is cool before anything starts.
-    print(f"-> Waiting for GPU temp ≤ {cool_temp:.0f}°C before baseline...")
-    wait_for_cool(gpu_id, target_temp=cool_temp, cool_period=0,
-                  stable_window=stable_window)
-
-    # Record idle temperature as our ambient proxy for the thermal model.
-    _, T_idle, _ = get_gpu_stats(gpu_id)
-
-    # Apply power limit and reset any leftover clock lock.
-    subprocess.run(["sudo", "nvidia-smi", "-i", g, "-pl", str(int(power_limit))],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["sudo", "nvidia-smi", "-i", g, "-rgc"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
     iteration_counter = multiprocessing.Value('q', 0)
     baseline_data = None
     steps_data = []
     current_stress = None  # always points to the running process so finally can clean up
 
+    # Clean up when the terminal is closed or the script is killed, not only on Ctrl+C.
+    signal.signal(signal.SIGTERM, _stop_on_signal)
+    signal.signal(signal.SIGHUP, _stop_on_signal)
+
+    guard = start_restore_guard(gpu_id, detected_pl)
     try:
+        # --- Fan ramp-up ---
+        # Set fans to 100% first, then wait a full minute. Fan motors have inertia
+        # and can take 30-60 s to reach full RPM from idle — measuring before they
+        # spin up gives falsely warm temps.
+        set_fan_speed(gpu_id, 100)
+        print("\n-> Waiting 60 s for fans to reach full speed...")
+        time.sleep(60)
+
+        # Ensure the card is cool before anything starts.
+        print(f"-> Waiting for GPU temp ≤ {cool_temp:.0f}°C before baseline...")
+        wait_for_cool(gpu_id, target_temp=cool_temp, cool_period=0,
+                      stable_window=stable_window)
+
+        # Record idle temperature as our ambient proxy for the thermal model.
+        _, T_idle, _ = get_gpu_stats(gpu_id)
+
+        # Apply power limit and reset any leftover clock lock.
+        subprocess.run(["sudo", "nvidia-smi", "-i", g, "-pl", str(int(power_limit))],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["sudo", "nvidia-smi", "-i", g, "-rgc"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
         # ── Phase 1: baseline at clock_start ──────────────────────────────────
         print(f"\n[Phase 1] Baseline at {clock_start} MHz ({power_limit:.0f}W PL)...")
         subprocess.run(["sudo", "nvidia-smi", "-i", g, "-lgc", f"{clock_start},{clock_start}"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        current_stress = launch_stress(iteration_counter)
+        current_stress = launch_stress(gpu_id, iteration_counter)
         if current_stress is None:
             print("[Error] Could not start GPU load for baseline. Aborting.")
             sys.exit(1)
@@ -685,7 +779,7 @@ def main():
             subprocess.run(["sudo", "nvidia-smi", "-i", g, "-lgc", f"{current_clock},{current_clock}"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-            current_stress = launch_stress(iteration_counter)
+            current_stress = launch_stress(gpu_id, iteration_counter)
             if current_stress is None:
                 print(f"[Warning] Could not start load at {current_clock} MHz — skipping step.")
                 current_clock += clock_advance
@@ -731,15 +825,12 @@ def main():
     except KeyboardInterrupt:
         print("\nTest interrupted.")
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
         stop_stress(current_stress)
         print("\n--- Cleaning up ---")
-        print("-> Resetting core clocks to default...")
-        subprocess.run(["sudo", "nvidia-smi", "-i", g, "-rgc"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print("-> Restoring stock power limit...")
-        subprocess.run(["sudo", "nvidia-smi", "-i", g, "-pl", str(int(detected_pl))],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        reset_fan_speed(gpu_id)
+        print("-> Restoring stock clocks, power limit and automatic fan control...")
+        restore_stock(guard, gpu_id, detected_pl)
 
         if steps_data and baseline_data:
             best_mhz = max(steps_data, key=lambda x: x['mhz_per_w'])

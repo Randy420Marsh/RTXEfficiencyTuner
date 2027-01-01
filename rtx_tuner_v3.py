@@ -191,6 +191,7 @@ class AdvancedRTXTuner(QWidget):
         self.current_gpu_index = 0
         self.handle = pynvml.nvmlDeviceGetHandleByIndex(0)
         self.last_applied_fan = -1
+        self._fan_guard = None   # see _start_fan_guard
         self._sudo_ok = True
         self._sudo_warned = False
         self._init_clock_limits()
@@ -274,6 +275,10 @@ class AdvancedRTXTuner(QWidget):
         result = subprocess.run(["sudo", "-n", "-v"], capture_output=True)
         self._sudo_ok = (result.returncode == 0)
         self._set_sudo_badge(self._sudo_ok)
+        if self._sudo_ok:
+            self._sudo_warned = False
+        elif self._fan_guard is not None:
+            self._handle_sudo_failure()
 
     def _set_sudo_badge(self, ok: bool):
         if not hasattr(self, "_sudo_status_lbl"):
@@ -294,7 +299,8 @@ class AdvancedRTXTuner(QWidget):
             )
 
     def _handle_sudo_failure(self):
-        """Called when a sudo nvidia-settings command fails. Pauses fan control."""
+        """Called when sudo stops working. Hands the fans back to the VBIOS curve."""
+        self._restore_auto_fan()
         self._sudo_ok = False
         self._set_sudo_badge(False)
         if not self._sudo_warned:
@@ -302,20 +308,40 @@ class AdvancedRTXTuner(QWidget):
             QMessageBox.warning(
                 self, "sudo credentials expired",
                 "Fan control requires sudo credentials, which have expired.\n\n"
-                "The fan curve has been paused at its last applied speed.\n"
-                "Control will resume automatically on the next 4-minute refresh.\n\n"
-                "To refresh immediately, run in a terminal:\n"
+                "The fans have been returned to automatic (VBIOS) control.\n"
+                "Your fan mode will resume on the next 4-minute refresh after you\n"
+                "run this in the terminal this program was started from:\n"
                 "    sudo -v",
             )
 
-    def _restore_auto_fan(self):
-        """Restore VBIOS automatic fan control. Best-effort — does not crash on failure."""
-        idx = self.current_gpu_index
-        subprocess.run(
-            ["sudo", "-n", "nvidia-settings", "-a", f"[gpu:{idx}]/GPUFanControlState=0"],
-            capture_output=True,
+    def _start_fan_guard(self):
+        """
+        Start a small root process that returns this GPU's fans to automatic
+        control when its stdin closes. That happens when _restore_auto_fan()
+        closes it, and also when this program crashes or is killed. It becomes
+        root now, so it still works after the sudo password has expired.
+        """
+        cmd = (
+            "trap '' INT HUP TERM; cat >/dev/null; "
+            'exec nvidia-settings -a "[gpu:$1]/GPUFanControlState=0"'
         )
+        self._fan_guard = subprocess.Popen(
+            ["sudo", "-n", "sh", "-c", cmd, "sh", str(self.current_gpu_index)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    def _restore_auto_fan(self):
+        """Restore VBIOS automatic fan control if this program had taken it over."""
+        guard, self._fan_guard = self._fan_guard, None
         self.last_applied_fan = -1
+        if guard is None:
+            return
+        guard.stdin.close()
+        try:
+            # Wait, so a late restore cannot undo a manual speed set after this.
+            guard.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            print("Fan control: restoring automatic mode is taking longer than expected.")
 
     def _get_fan_start_idx(self):
         """Return the global nvidia-settings fan index for the first fan of the current GPU."""
@@ -329,8 +355,8 @@ class AdvancedRTXTuner(QWidget):
 
     def closeEvent(self, event):
         """Restore auto fan control and shut down NVML cleanly on exit."""
-        if self.fan_mode.currentText() != "VBIOS Auto":
-            self._restore_auto_fan()
+        self.timer.stop()
+        self._restore_auto_fan()
         try:
             pynvml.nvmlShutdown()
         except Exception:
@@ -563,7 +589,7 @@ class AdvancedRTXTuner(QWidget):
             try:
                 fan_pct = pynvml.nvmlDeviceGetFanSpeed(h)
                 try:
-                    idx = self.current_gpu_index
+                    idx = self._get_fan_start_idx()
                     rpm_out = subprocess.check_output(
                         f"nvidia-settings -t -q '[fan:{idx}]/GPUCurrentFanSpeedRPM'",
                         shell=True, text=True, stderr=subprocess.DEVNULL,
@@ -622,6 +648,8 @@ class AdvancedRTXTuner(QWidget):
 
         except Exception as e:
             print(f"Loop error: {e}")
+            # Without readings the fans would stay at their last fixed speed.
+            self._restore_auto_fan()
 
     def calculate_target_fan(self, temp):
         """
@@ -658,6 +686,10 @@ class AdvancedRTXTuner(QWidget):
 
         idx = self.current_gpu_index
 
+        # Make sure the fans go back to automatic whatever happens to this program.
+        if self._fan_guard is None or self._fan_guard.poll() is not None:
+            self._start_fan_guard()
+
         # Enable manual fan control — if this fails, sudo has expired.
         r = subprocess.run(
             ["sudo", "-n", "nvidia-settings", "-a", f"[gpu:{idx}]/GPUFanControlState=1"],
@@ -684,6 +716,7 @@ class AdvancedRTXTuner(QWidget):
         self.last_applied_fan = speed
 
     def change_gpu(self, i):
+        self._restore_auto_fan()   # do not leave the previous card at a fixed speed
         self.current_gpu_index = i
         self.handle = pynvml.nvmlDeviceGetHandleByIndex(i)
         self.last_applied_fan = -1

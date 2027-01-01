@@ -66,7 +66,7 @@ sudo systemctl restart cpufrequtils
 - **Two-phase cooldown protocol** — waits for die temperature *and* heatsink bulk stabilisation before each step, eliminating measurement contamination from accumulated heat
 - **Inverted sweep mode** (`--inverted`) — sweeps low→high to visualise cumulative thermal warmup
 - Prints ready-to-paste `nvidia-smi` and `nvidia-settings` commands for the recommended settings at the end of every run
-- Safe: fans are set to 100% before any measurement, stock settings are always restored in the `finally` block
+- Safe: fans are set to 100% before any measurement, stock settings are restored at the end, and also if the script is interrupted, killed or its terminal is closed
 
 ---
 
@@ -107,7 +107,7 @@ Or manually:
 ```bash
 # tune_and_graph.py
 uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
-uv pip install matplotlib
+uv pip install matplotlib nvidia-ml-py
 
 # rtx_tuner_v3.py
 uv pip install nvidia-ml-py PyQt6
@@ -117,7 +117,7 @@ uv pip install nvidia-ml-py PyQt6
 |---|---|---|
 | `torch` + `torchvision` | cu132 build | 8192×8192 FP32 matmul compute workload |
 | `matplotlib` | latest | Efficiency curve plots |
-| `nvidia-ml-py` | 13.x | NVML bindings for GPU stats in the GUI (NVIDIA's official package — replaces deprecated `pynvml`) |
+| `nvidia-ml-py` | 13.x | NVML bindings for GPU stats in the GUI and the fan count in the sweep (NVIDIA's official package — replaces deprecated `pynvml`) |
 | `PyQt6` | 6.x | Qt GUI framework for `rtx_tuner_v3.py` |
 
 > **CUDA version:** The `requirements.txt` targets CUDA 13.2 (`cu132`) for RTX 50-series (Blackwell) GPUs. For older cards replace `cu132` with your installed CUDA version — `cu121` or `cu124` are common for RTX 40-series. Check with `nvidia-smi` (top-right corner shows the CUDA version).
@@ -180,7 +180,7 @@ python tune_and_graph.py --target 0 \
 | `--test-duration SEC` | `5` | Seconds to run at each clock before sampling |
 | `--power-limit W` | auto | Power limit applied for the sweep. Defaults to stock value |
 | `--cool-period SEC` | `30` | Minimum wait after each step before polling temperature |
-| `--cool-temp °C` | `40` | Temperature ceiling — next step won't start above this |
+| `--cool-temp °C` | `40` | Temperature ceiling — next step won't start above this, unless the card idles warmer (no 1 °C drop in 120 s) |
 | `--stable-window SEC` | `30` | Seconds of <0.5°C drift required to confirm heatsink equilibration |
 | `--inverted` | off | Sweep low→high instead of high→low |
 
